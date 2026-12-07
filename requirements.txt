@@ -1,2 +1,1 @@
 pip install -r requirements.txt
-streamlit run fire_extinguisher_filler.py --server.address 0.0.0.0 --server.port 8501
