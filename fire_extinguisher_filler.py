@@ -178,25 +178,41 @@ def hex_to_rgb(hex_color: str) -> tuple:
     return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
 
 
-@st.cache_data(show_spinner="Reading register...")
-def load_register(file_bytes: bytes):
-    """Return (clean DataFrame, stats dict). Store Code or New Store Code may be missing."""
-    raw = pd.read_excel(io.BytesIO(file_bytes), dtype=object)
-    cols = list(raw.columns)
-    normed = [norm_header(c) for c in cols]
+def read_headers(file_bytes: bytes) -> list:
+    return [str(c) for c in pd.read_excel(io.BytesIO(file_bytes), dtype=object, nrows=0).columns]
 
+
+def detect_columns(cols: list) -> dict:
+    """Automatic match of register headers to fields. None = not found."""
+    normed = [norm_header(c) for c in cols]
     idx = {}
     for key, rule in COLUMN_RULES.items():
         matches = [i for i, n in enumerate(normed) if rule(n)]
         idx[key] = matches[0] if matches else None
+    return idx
+
+
+@st.cache_data(show_spinner="Reading register...")
+def load_register(file_bytes: bytes, manual: tuple = ()):
+    """Return (clean DataFrame, stats dict).
+
+    manual: tuple of (field, column_name) pairs chosen in the sidebar. A pair with
+    column_name "(none)" means the field is left blank. Store Code or New Store Code is needed.
+    """
+    raw = pd.read_excel(io.BytesIO(file_bytes), dtype=object)
+    cols = list(raw.columns)
+    idx = detect_columns(cols)
+    for field, colname in manual:
+        idx[field] = None if colname == "(none)" else cols.index(colname)
+    # Registers with no separate serial column: the Extinguisher ID is the serial number.
+    if idx["serial"] is None and idx["extinguisher_id"] is not None:
+        idx["serial"] = idx["extinguisher_id"]
 
     if idx["store_code"] is None and idx["new_store_code"] is None:
         raise ValueError(f"No store code column found. Columns found: {cols}")
-    if idx["supervisor"] is None:
-        raise ValueError(f"No 'Supervisor Name' column found. Columns found: {cols}")
 
-    # Status: use a column named "Status"; otherwise the column right after Supervisor Name.
-    if idx["status"] is None and idx["supervisor"] + 1 < len(cols):
+    # Status: a column named "Status"; otherwise the column right after Supervisor Name.
+    if idx["status"] is None and idx["supervisor"] is not None and idx["supervisor"] + 1 < len(cols):
         idx["status"] = idx["supervisor"] + 1
 
     def col(key):
@@ -411,7 +427,33 @@ if excel_file is None or template_file is None:
     st.info("Upload the register Excel file and the blank checklist PDF in the sidebar to start.")
     st.stop()
 
-df, stats = load_register(excel_file.getvalue())
+headers = read_headers(excel_file.getvalue())
+auto = detect_columns(headers)
+
+st.sidebar.header("Column mapping")
+st.sidebar.caption("Auto-detected from your register. Change any that are wrong; choose (none) to skip.")
+MAP_FIELDS = [
+    ("store_code", "Store Code"),
+    ("new_store_code", "New Store Code"),
+    ("store_name", "Store Name"),
+    ("format", "Format"),
+    ("supervisor", "Supervisor Name"),
+    ("status", "Status"),
+]
+manual = []
+for field, label in MAP_FIELDS:
+    options = ["(none)"] + headers
+    default = auto[field]
+    index = (default + 1) if default is not None else 0
+    chosen_col = st.sidebar.selectbox(label, options, index=index, key=f"map_{field}")
+    manual.append((field, chosen_col))
+
+try:
+    df, stats = load_register(excel_file.getvalue(), tuple(manual))
+except ValueError as e:
+    st.error(str(e))
+    st.write("Columns in your file:", headers)
+    st.stop()
 template_bytes = template_file.getvalue()
 
 if "overrides" not in st.session_state:
@@ -436,7 +478,8 @@ statuses = sorted(df["status"].unique())
 default_status = [s for s in statuses if s.lower() == "active"] or statuses
 sel_statuses = f2.multiselect("Status", statuses, default=default_status)
 
-base = df[df["supervisor"].isin(sel_supervisors) & df["status"].isin(sel_statuses)]
+supervisor_mask = df["supervisor"].isin(sel_supervisors) if supervisors else True
+base = df[supervisor_mask & df["status"].isin(sel_statuses)]
 base = base[base[key_col] != ""]
 name_lookup = base.groupby(key_col)["store_name"].first().to_dict()
 code_options = sorted(base[key_col].unique())
