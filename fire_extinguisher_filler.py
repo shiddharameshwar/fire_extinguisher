@@ -3,9 +3,9 @@ Fire Extinguisher Report Filler - Streamlit web app.
 
 - Reads the extinguisher register (Excel).
 - Filters by Status, Supervisor Name and Store Code (or New Store Code).
-- Edit Make, Model, Serial No, Remarks, Refilled / Serviced / Next Test Due dates.
+- Edit Make, Serial No, Remarks and the inspection / refill / due dates.
 - Choose the text colour and report date for the PDF.
-- Fills the Fire Extinguisher Details PDF for each store
+- Fills the FIRE_EXTINGUISHER_CHECKLIST_UPDATED_v2 PDF for each store
   (stores with more than 17 extinguishers get extra pages automatically).
 - Download one PDF, or a ZIP with one PDF per store.
 
@@ -15,7 +15,6 @@ Run:
 """
 
 import calendar
-import hashlib
 import io
 import math
 import re
@@ -30,41 +29,85 @@ st.set_page_config(page_title="Fire Extinguisher Report Filler", page_icon="🧯
 
 # ---------------------------------------------------------------------------
 # Template layout (PDF points, origin top-left, A4 landscape 842 x 595).
-# Measured from the FIRE_EXTINGUISHER_CHECKLIST template.
+# Measured from FIRE_EXTINGUISHER_CHECKLIST_UPDATED_v2.pdf (21 columns).
 # ---------------------------------------------------------------------------
 ROWS_PER_PAGE = 17
 
-# Top/bottom edges of the 17 data rows (18 edges).
-ROW_EDGES = [
-    181.1, 196.9, 212.6, 228.4, 244.0, 259.6, 275.4, 291.1, 306.9,
-    322.4, 338.1, 353.9, 369.6, 385.1, 400.9, 416.4, 432.4, 447.9,
-]
+TABLE_LEFT = 22.7
+TABLE_RIGHT = 819.2
+N_COLS = 21
+COL_W = (TABLE_RIGHT - TABLE_LEFT) / N_COLS
 
-# Left/right edges of each data column.
+HEADER_BOTTOM = 149.1   # bottom edge of the column-header row
+ROW_H = 19.0            # height of each data row
+
+# Top/bottom edges of the 17 data rows (18 edges).
+ROW_EDGES = [HEADER_BOTTOM + k * ROW_H for k in range(ROWS_PER_PAGE + 1)]
+
+# Column index (0-based, left to right) for each field.
+COL_INDEX = {
+    "sl_no": 0,
+    "store_code": 1,
+    "extinguisher_id": 2,
+    "location": 3,
+    "type": 4,
+    "capacity": 5,
+    "weight": 6,
+    "serial": 7,          # printed as "Cylinder Serial No."
+    "make": 8,
+    "mfg_date": 9,
+    "refilled": 10,       # "Last Refilling Date"
+    "hpt": 11,            # "HPT Date"
+    "inspection": 12,     # "Date of Inspection"
+    "pressure": 13,
+    "seal_pin": 14,
+    "physical": 15,
+    "access": 16,
+    "overall": 17,        # "Overall Status (OK / Not OK)"
+    "remarks": 18,
+    "inspected_by": 19,
+    "next_due": 20,       # "Next Due Date"
+}
 COLS = {
-    "make": (141.1, 195.6),
-    "model": (195.6, 249.6),
-    "serial": (249.6, 307.4),
-    "type": (307.4, 369.6),
-    "capacity": (369.6, 443.6),
-    "refilled": (443.6, 528.4),
-    "serviced": (528.4, 612.9),
-    "next_due": (612.9, 686.9),
-    "remarks": (686.9, 781.1),
+    field: (TABLE_LEFT + i * COL_W, TABLE_LEFT + (i + 1) * COL_W)
+    for field, i in COL_INDEX.items()
 }
 
-# Header fields: (x_start, baseline_y, right_limit) placed after each printed label.
-HDR_STORE_CODE = (135.0, 141.5, 249.0)
-HDR_STORE_NAME = (310.0, 141.5, 527.0)
-HDR_FORMAT = (598.0, 141.5, 685.0)
-HDR_DATE = (715.0, 141.5, 779.0)
+# Header fields: (x_start, baseline_y, right_limit).
+HDR_STORE_NAME = (78.0, 95.5, 330.0)
+HDR_FORMAT = (402.5, 95.5, 609.0)
+HDR_DATE = (646.5, 95.5, 808.0)
 
 DEFAULT_INK_HEX = "#00008C"  # dark blue, so filled text stands out from the printed form
 FONT = "helv"
 
-TEXT_FIELDS = ["make", "model", "serial", "remarks"]
-DATE_FIELDS = ["refilled", "serviced", "next_due"]
+# Fields the user fills in the editor. The "blank check" uses CORE_FIELDS only.
+DATE_FIELDS = ["refilled", "hpt", "inspection", "next_due"]
+TEXT_FIELDS = [
+    "make", "serial", "extinguisher_id", "location", "weight", "pressure",
+    "seal_pin", "physical", "access", "overall", "remarks", "inspected_by",
+]
 EDIT_FIELDS = TEXT_FIELDS + DATE_FIELDS
+CORE_FIELDS = ["make", "serial", "remarks", "refilled", "inspection", "next_due"]
+
+FIELD_LABELS = {
+    "make": "Make",
+    "serial": "Cylinder Serial No.",
+    "extinguisher_id": "Extinguisher ID",
+    "location": "Location",
+    "weight": "Weight (Kg)",
+    "pressure": "Pressure Status",
+    "seal_pin": "Seal & Pin",
+    "physical": "Physical Condition",
+    "access": "Accessibility",
+    "overall": "Overall Status (OK / Not OK)",
+    "remarks": "Remarks",
+    "inspected_by": "Inspected By",
+    "refilled": "Last Refilling Date",
+    "hpt": "HPT Date",
+    "inspection": "Date of Inspection",
+    "next_due": "Next Due Date",
+}
 
 # Register column matching rules (normalized, lowercase header text).
 COLUMN_RULES = {
@@ -73,17 +116,28 @@ COLUMN_RULES = {
     "store_name": lambda n: n == "store name",
     "format": lambda n: n == "format",
     "make": lambda n: n == "make",
-    "model": lambda n: n == "model",
+    "extinguisher_id": lambda n: n.startswith("extinguisher id"),
+    "location": lambda n: n == "location",
     "type": lambda n: n.startswith("type"),
     "capacity": lambda n: n.startswith("capacity"),
+    "weight": lambda n: n.startswith("weight"),
     "serial": lambda n: n == "sl no",
-    "refilled": lambda n: n.startswith("refill"),
-    "serviced": lambda n: n.startswith("servis"),
-    "next_due": lambda n: n.startswith("next test"),
+    "mfg_date": lambda n: n.startswith("mfg"),
+    "refilled": lambda n: n.startswith("refill") or n.startswith("last refill"),
+    "hpt": lambda n: n.startswith("hpt"),
+    "inspection": lambda n: n.startswith("date of inspection") or n.startswith("servic"),
+    "pressure": lambda n: n.startswith("pressure"),
+    "seal_pin": lambda n: n.startswith("seal"),
+    "physical": lambda n: n.startswith("physical"),
+    "access": lambda n: n.startswith("accessib"),
+    "overall": lambda n: n.startswith("overall status"),
+    "next_due": lambda n: n.startswith("next test") or n.startswith("next due"),
     "remarks": lambda n: n.startswith("remark"),
+    "inspected_by": lambda n: n.startswith("inspected by"),
     "supervisor": lambda n: n.startswith("supervisor"),
     "status": lambda n: n == "status",
 }
+# Note: a register "Status" column is the filter status; "Overall Status" is the PDF field.
 
 
 # ---------------------------------------------------------------------------
@@ -103,9 +157,15 @@ def clean_text(value) -> str:
 
 
 def to_date(value):
-    if value is None or pd.isna(value):
+    """Real Excel dates are used as they are. Text dates: ISO (2026-03-01) is year-month-day,
+    anything else is treated as day-first (01/03/2026 = 1 March)."""
+    if value is None or (not isinstance(value, (dt.date, pd.Timestamp)) and pd.isna(value)):
         return None
-    ts = pd.to_datetime(value, errors="coerce", dayfirst=True)
+    if isinstance(value, (dt.date, pd.Timestamp)):
+        return pd.Timestamp(value).date()
+    text = str(value).strip()
+    dayfirst = not re.match(r"^\d{4}-\d{2}-\d{2}", text)
+    ts = pd.to_datetime(text, errors="coerce", dayfirst=dayfirst)
     return None if pd.isna(ts) else ts.date()
 
 
@@ -140,7 +200,7 @@ def load_register(file_bytes: bytes):
         idx["status"] = idx["supervisor"] + 1
 
     def col(key):
-        i = idx[key]
+        i = idx.get(key)
         if i is None:
             return pd.Series([""] * len(raw), index=raw.index, dtype=object)
         return raw.iloc[:, i]
@@ -154,19 +214,15 @@ def load_register(file_bytes: bytes):
             "new_store_code": col("new_store_code").map(clean_text),
             "store_name": col("store_name").map(clean_text),
             "format": col("format").map(clean_text),
-            "make": col("make").map(clean_text),
-            "model": col("model").map(clean_text),
-            "type": col("type").map(clean_text),
-            "capacity": col("capacity").map(clean_text),
-            "serial": col("serial").map(clean_text),
-            "refilled": col("refilled").map(to_date),
-            "serviced": col("serviced").map(to_date),
-            "next_due": col("next_due").map(to_date),
-            "remarks": col("remarks").map(clean_text),
             "supervisor": col("supervisor").map(clean_text),
             "status": col("status").map(clean_text),
         }
     )
+    for field in TEXT_FIELDS + ["type", "capacity"]:      # type/capacity are read-only
+        df[field] = col(field).map(clean_text)
+    for field in DATE_FIELDS + ["mfg_date"]:               # mfg_date is read-only
+        df[field] = col(field).map(to_date)
+
     df["status"] = df["status"].replace("", "(blank)")
 
     # Drop rows with no store code (cannot be placed on a report).
@@ -209,6 +265,18 @@ def add_months(d: dt.date, months: int) -> dt.date:
 # ---------------------------------------------------------------------------
 # PDF filling
 # ---------------------------------------------------------------------------
+@st.cache_data(show_spinner=False)
+def clean_template(template_bytes: bytes) -> bytes:
+    """Remove the template's built-in form fields so the typed text is not covered by empty boxes."""
+    doc = pymupdf.open(stream=template_bytes, filetype="pdf")
+    for page in doc:
+        for widget in list(page.widgets() or []):
+            page.delete_widget(widget)
+    out = doc.tobytes(garbage=3, deflate=True)
+    doc.close()
+    return out
+
+
 def fit_text(text: str, max_width: float, max_size: float, min_size: float = 5.0):
     """Shrink the font to fit, then cut text if it still does not fit."""
     size = max_size
@@ -232,14 +300,14 @@ def put_cell(page: pymupdf.Page, text: str, col: tuple, top: float, bottom: floa
     if not text:
         return
     x0, x1 = col
-    size, t = fit_text(text, (x1 - x0) - 5, 8.0)
+    size, t = fit_text(text, (x1 - x0) - 4, 7.5)
     baseline = (top + bottom) / 2 + size * 0.35
-    page.insert_text((x0 + 2.5, baseline), t, fontsize=size, fontname=FONT, color=ink)
+    page.insert_text((x0 + 2, baseline), t, fontsize=size, fontname=FONT, color=ink)
 
 
 def fill_store_pdf(template_bytes: bytes, store: dict, report_date: dt.date, ink: tuple) -> bytes:
     """Build one PDF for a store. Adds pages when the store has more than 17 extinguishers."""
-    tpl = pymupdf.open(stream=template_bytes, filetype="pdf")
+    tpl = pymupdf.open(stream=clean_template(template_bytes), filetype="pdf")
     out = pymupdf.open()
     rows = store["rows"]
     n_pages = max(1, math.ceil(len(rows) / ROWS_PER_PAGE))
@@ -248,7 +316,6 @@ def fill_store_pdf(template_bytes: bytes, store: dict, report_date: dt.date, ink
         out.insert_pdf(tpl, from_page=0, to_page=0)
         page = out[-1]
 
-        put_header(page, store["store_code"], HDR_STORE_CODE, ink)
         put_header(page, store["store_name"], HDR_STORE_NAME, ink)
         put_header(page, store["format"], HDR_FORMAT, ink)
         put_header(page, fmt_date(report_date), HDR_DATE, ink)
@@ -257,15 +324,27 @@ def fill_store_pdf(template_bytes: bytes, store: dict, report_date: dt.date, ink
         for k, row in enumerate(chunk):
             top, bottom = ROW_EDGES[k], ROW_EDGES[k + 1]
             values = {
-                "make": row["make"],
-                "model": row["model"],
-                "serial": row["serial"],
+                "sl_no": str(p * ROWS_PER_PAGE + k + 1),
+                "store_code": store["store_code"],
+                "extinguisher_id": row["extinguisher_id"],
+                "location": row["location"],
                 "type": row["type"],
                 "capacity": row["capacity"],
+                "weight": row["weight"],
+                "serial": row["serial"],
+                "make": row["make"],
+                "mfg_date": fmt_date(row["mfg_date"]) if row["mfg_date"] else "",
                 "refilled": fmt_date(row["refilled"]),
-                "serviced": fmt_date(row["serviced"]),
-                "next_due": fmt_date(row["next_due"]),
+                "hpt": fmt_date(row["hpt"]),
+                "inspection": fmt_date(row["inspection"]),
+                "pressure": row["pressure"],
+                "seal_pin": row["seal_pin"],
+                "physical": row["physical"],
+                "access": row["access"],
+                "overall": row["overall"],
                 "remarks": row["remarks"],
+                "inspected_by": row["inspected_by"],
+                "next_due": fmt_date(row["next_due"]),
             }
             for field, text in values.items():
                 put_cell(page, text, COLS[field], top, bottom, ink)
@@ -376,20 +455,30 @@ if filtered.empty:
 # --- Edit table ------------------------------------------------------------
 st.subheader("Edit extinguisher details")
 st.caption(
-    "Fill blank Make, Model, Serial No and Remarks, and set the Refilled, Serviced and Next Test Due dates. "
-    "Edits are kept when you change filters."
+    "Fill blank Make, Cylinder Serial No., Remarks and the Last Refilling, Date of Inspection and "
+    "Next Due dates. Other columns are optional. Edits are kept when you change filters."
 )
-show_blank_only = st.checkbox("Show only rows with a blank field", value=True)
+show_blank_only = st.checkbox("Show only rows with a blank core field", value=True)
 
 view = filtered[["row_id", key_col, "store_name"] + EDIT_FIELDS].rename(columns={key_col: "store"})
 view = view.reset_index(drop=True)
 if show_blank_only:
-    blank = (view[TEXT_FIELDS] == "").any(axis=1) | view[DATE_FIELDS].isna().any(axis=1)
+    blank = (view[CORE_FIELDS[:3]] == "").any(axis=1) | view[["refilled", "inspection", "next_due"]].isna().any(axis=1)
     view = view[blank].reset_index(drop=True)
 
 if view.empty:
-    st.info("No blank fields in the current selection.")
+    st.info("No blank core fields in the current selection.")
 else:
+    column_config = {
+        "row_id": None,  # hidden helper column
+        "store": st.column_config.TextColumn("Store"),
+        "store_name": st.column_config.TextColumn("Store Name"),
+    }
+    for f in TEXT_FIELDS:
+        column_config[f] = st.column_config.TextColumn(FIELD_LABELS[f], max_chars=120 if f == "remarks" else 40)
+    for f in DATE_FIELDS:
+        column_config[f] = st.column_config.DateColumn(FIELD_LABELS[f], format="DD-MM-YYYY")
+
     edited = st.data_editor(
         view,
         key="fill_editor",
@@ -397,18 +486,7 @@ else:
         num_rows="fixed",
         use_container_width=True,
         disabled=["row_id", "store", "store_name"],
-        column_config={
-            "row_id": None,  # hidden helper column
-            "store": st.column_config.TextColumn("Store"),
-            "store_name": st.column_config.TextColumn("Store Name"),
-            "make": st.column_config.TextColumn("Make", max_chars=40),
-            "model": st.column_config.TextColumn("Model", max_chars=40),
-            "serial": st.column_config.TextColumn("Serial No", max_chars=40),
-            "remarks": st.column_config.TextColumn("Remarks", max_chars=120),
-            "refilled": st.column_config.DateColumn("Refilled On Date", format="DD-MM-YYYY"),
-            "serviced": st.column_config.DateColumn("Serviced On Date", format="DD-MM-YYYY"),
-            "next_due": st.column_config.DateColumn("Next Test Due On Date", format="DD-MM-YYYY"),
-        },
+        column_config=column_config,
     )
 
     # Save only the cells the user changed in this run.
@@ -464,19 +542,6 @@ with st.expander("Data check", expanded=False):
 
 # --- Generate -------------------------------------------------------------
 st.subheader("Generate PDFs")
-
-# Every setting and every row that goes into the PDFs. If any of them changes,
-# the PDFs already generated are out of date, so they are removed.
-settings_sig = hashlib.md5(
-    (
-        repr((report_date.isoformat(), ink_hex, key_col))
-        + filtered.astype(str).to_csv(index=False)
-    ).encode("utf-8")
-).hexdigest()
-if st.session_state.get("results_sig") != settings_sig:
-    st.session_state.pop("results", None)
-    st.session_state.pop("results_sig", None)
-
 if st.button("Generate PDFs", type="primary"):
     results = {}
     progress = st.progress(0.0, text="Generating...")
@@ -489,7 +554,6 @@ if st.button("Generate PDFs", type="primary"):
         progress.progress(i / len(chosen), text=f"Generated {i} of {len(chosen)}")
     progress.empty()
     st.session_state.results = results
-    st.session_state.results_sig = settings_sig
 
 results = st.session_state.get("results", {})
 if results:
@@ -516,4 +580,4 @@ if results:
         mime="application/pdf",
         key="single_dl",
     )
-    st.caption("Any change to filters, edits, colour or date clears these files. Click Generate PDFs again.")
+    st.caption("If you change any filter, edit, colour or date, click Generate PDFs again.")
