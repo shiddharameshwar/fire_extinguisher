@@ -1,12 +1,12 @@
 """
 Fire Extinguisher Report Filler - Streamlit web app.
 
-- Reads the extinguisher register (Excel).
+- Reads the extinguisher register (Excel) and lets you map its columns.
 - Filters by Status, Supervisor Name and Store Code (or New Store Code).
-- Edit Make, Serial No, Remarks and the inspection / refill / due dates.
-- Choose the text colour and report date for the PDF.
-- Fills the FIRE_EXTINGUISHER_CHECKLIST_UPDATED_v2 PDF for each store
-  (stores with more than 17 extinguishers get extra pages automatically).
+- Edits Make, Serial No, Remarks and the inspection / refill / due dates.
+- Fills the blank checklist PDF for each store. The column and row positions
+  are read from the uploaded PDF itself, so 17-column and 21-column versions
+  both work. Stores with more rows than fit on one page get extra pages.
 - Download one PDF, or a ZIP with one PDF per store.
 
 Run:
@@ -27,61 +27,10 @@ import streamlit as st
 
 st.set_page_config(page_title="Fire Extinguisher Report Filler", page_icon="🧯", layout="wide")
 
-# ---------------------------------------------------------------------------
-# Template layout (PDF points, origin top-left, A4 landscape 842 x 595).
-# Measured from FIRE_EXTINGUISHER_CHECKLIST_UPDATED_v2.pdf (21 columns).
-# ---------------------------------------------------------------------------
-ROWS_PER_PAGE = 17
-
-TABLE_LEFT = 22.7
-TABLE_RIGHT = 819.2
-N_COLS = 21
-COL_W = (TABLE_RIGHT - TABLE_LEFT) / N_COLS
-
-HEADER_BOTTOM = 149.1   # bottom edge of the column-header row
-ROW_H = 19.0            # height of each data row
-
-# Top/bottom edges of the 17 data rows (18 edges).
-ROW_EDGES = [HEADER_BOTTOM + k * ROW_H for k in range(ROWS_PER_PAGE + 1)]
-
-# Column index (0-based, left to right) for each field.
-COL_INDEX = {
-    "sl_no": 0,
-    "store_code": 1,
-    "extinguisher_id": 2,
-    "location": 3,
-    "type": 4,
-    "capacity": 5,
-    "weight": 6,
-    "serial": 7,          # printed as "Cylinder Serial No."
-    "make": 8,
-    "mfg_date": 9,
-    "refilled": 10,       # "Last Refilling Date"
-    "hpt": 11,            # "HPT Date"
-    "inspection": 12,     # "Date of Inspection"
-    "pressure": 13,
-    "seal_pin": 14,
-    "physical": 15,
-    "access": 16,
-    "overall": 17,        # "Overall Status (OK / Not OK)"
-    "remarks": 18,
-    "inspected_by": 19,
-    "next_due": 20,       # "Next Due Date"
-}
-COLS = {
-    field: (TABLE_LEFT + i * COL_W, TABLE_LEFT + (i + 1) * COL_W)
-    for field, i in COL_INDEX.items()
-}
-
-# Header fields: (x_start, baseline_y, right_limit).
-HDR_STORE_NAME = (78.0, 95.5, 330.0)
-HDR_FORMAT = (402.5, 95.5, 609.0)
-HDR_DATE = (646.5, 95.5, 808.0)
-
 DEFAULT_INK_HEX = "#00008C"  # dark blue, so filled text stands out from the printed form
 FONT = "helv"
 
-# Fields the user fills in the editor. The "blank check" uses CORE_FIELDS only.
+# Fields the user can edit in the table.
 DATE_FIELDS = ["refilled", "hpt", "inspection", "next_due"]
 TEXT_FIELDS = [
     "make", "serial", "extinguisher_id", "location", "weight", "pressure",
@@ -137,7 +86,7 @@ COLUMN_RULES = {
     "supervisor": lambda n: n.startswith("supervisor"),
     "status": lambda n: n == "status",
 }
-# Note: a register "Status" column is the filter status; "Overall Status" is the PDF field.
+# A register "Status" column is the filter. "Overall Status" is the PDF field.
 
 
 # ---------------------------------------------------------------------------
@@ -149,7 +98,7 @@ def norm_header(name) -> str:
 
 def clean_text(value) -> str:
     """Trim spaces; turn whole-number floats such as 1975.0 into '1975'."""
-    if value is None or pd.isna(value):
+    if value is None or (not isinstance(value, str) and pd.isna(value)):
         return ""
     if isinstance(value, float) and value.is_integer():
         return str(int(value))
@@ -271,19 +220,12 @@ def build_groups(df: pd.DataFrame, key_col: str) -> dict:
     return groups
 
 
-def add_months(d: dt.date, months: int) -> dt.date:
-    month_index = d.month - 1 + months
-    year = d.year + month_index // 12
-    month = month_index % 12 + 1
-    return dt.date(year, month, min(d.day, calendar.monthrange(year, month)[1]))
-
-
 # ---------------------------------------------------------------------------
-# PDF filling
+# Template analysis: read the table grid and column headers from the PDF itself
 # ---------------------------------------------------------------------------
 @st.cache_data(show_spinner=False)
 def clean_template(template_bytes: bytes) -> bytes:
-    """Remove the template's built-in form fields so the typed text is not covered by empty boxes."""
+    """Remove the template's built-in form fields so typed text is not covered by empty boxes."""
     doc = pymupdf.open(stream=template_bytes, filetype="pdf")
     for page in doc:
         for widget in list(page.widgets() or []):
@@ -293,7 +235,172 @@ def clean_template(template_bytes: bytes) -> bytes:
     return out
 
 
-def fit_text(text: str, max_width: float, max_size: float, min_size: float = 5.0):
+def _cluster(values, tol=0.6):
+    """Merge values that are within tol points of each other (one line drawn twice)."""
+    out = []
+    for v in sorted(values):
+        if not out or v - out[-1] > tol:
+            out.append(v)
+    return out
+
+
+def _header_field_for(text: str, index: int):
+    """Map one column's header text to a PDF field name. Returns None if unknown."""
+    t = re.sub(r"[^a-z0-9 ]+", " ", text.lower())
+    t = re.sub(r"\s+", " ", t).strip()
+    if t.startswith("sl no") or t == "sl no":
+        return "sl_no" if index == 0 else "serial"
+    rules = [
+        ("cylinder", "serial"),
+        ("serial", "serial"),
+        ("new store code", None),
+        ("store code", "store_code"),
+        ("extinguisher", "extinguisher_id"),
+        ("location", "location"),
+        ("type", "type"),
+        ("capacity", "capacity"),
+        ("weight", "weight"),
+        ("make", "make"),
+        ("mfg", "mfg_date"),
+        ("refill", "refilled"),
+        ("hpt", "hpt"),
+        ("inspection", "inspection"),
+        ("serviced", "inspection"),
+        ("pressure", "pressure"),
+        ("seal", "seal_pin"),
+        ("physical", "physical"),
+        ("access", "access"),
+        ("overall", "overall"),
+        ("remark", "remarks"),
+        ("inspected", "inspected_by"),
+        ("next test", "next_due"),
+        ("next due", "next_due"),
+    ]
+    for key, field in rules:
+        if key in t:
+            return field
+    return None
+
+
+@st.cache_data(show_spinner=False)
+def analyze_template(clean_bytes: bytes) -> dict:
+    """Read the table grid, column headers and header-field positions from the blank PDF.
+
+    Returns a layout dict:
+      cols:      list of (x0, x1) for each table column
+      rows:      list of (top, bottom) for each data row on one page
+      fields:    {field name: column index}
+      header:    {"store_name"|"format"|"date": (x, baseline, right_limit)}
+      headers:   list of the header text for each column (shown in the app)
+    """
+    doc = pymupdf.open(stream=clean_bytes, filetype="pdf")
+    page = doc[0]
+
+    verticals, horizontals = [], []  # (x, y0, y1) and (y, x0, x1)
+    for dr in page.get_drawings():
+        for it in dr["items"]:
+            if it[0] == "l":
+                a, b = it[1], it[2]
+                if abs(a.x - b.x) < 0.6 and abs(a.y - b.y) > 5:
+                    verticals.append((a.x, min(a.y, b.y), max(a.y, b.y)))
+                elif abs(a.y - b.y) < 0.6 and abs(a.x - b.x) > 5:
+                    horizontals.append((a.y, min(a.x, b.x), max(a.x, b.x)))
+            elif it[0] == "re":
+                r = it[1]
+                if r.width < 0.6 and r.height > 5:
+                    verticals.append((r.x0, r.y0, r.y1))
+                elif r.height < 0.6 and r.width > 5:
+                    horizontals.append((r.y0, r.x0, r.x1))
+                elif r.width > 5 and r.height > 5:
+                    verticals += [(r.x0, r.y0, r.y1), (r.x1, r.y0, r.y1)]
+                    horizontals += [(r.y0, r.x0, r.x1), (r.y1, r.x0, r.x1)]
+
+    if not verticals or not horizontals:
+        doc.close()
+        raise ValueError("The blank PDF has no table lines that the app can read. Upload the blank checklist PDF.")
+
+    # The table is made of the longest vertical lines.
+    longest = max(y1 - y0 for _, y0, y1 in verticals)
+    tbl = [v for v in verticals if (v[2] - v[1]) >= 0.6 * longest]
+    left = min(x for x, _, _ in tbl)
+    tright = max(x for x, _, _ in tbl)
+    top = min(y0 for _, y0, _ in tbl)
+    bottom = max(y1 for _, _, y1 in tbl)
+
+    xs = _cluster([x for x, _, _ in tbl])
+    cols = [(xs[i], xs[i + 1]) for i in range(len(xs) - 1)]
+
+    hs = _cluster([
+        y for y, x0, x1 in horizontals
+        if x0 <= left + 2 and x1 >= tright - 2 and top - 0.6 <= y <= bottom + 0.6
+    ])
+    if len(hs) < 3 or len(cols) < 2:
+        doc.close()
+        raise ValueError("Could not read the table rows or columns from the blank PDF.")
+
+    header_bottom = hs[1]                       # first line below the column headers
+    rows = [(hs[i], hs[i + 1]) for i in range(1, len(hs) - 1)]
+
+    words = page.get_text("words")
+    doc.close()
+
+    # Column header text: words in the header band, grouped by column.
+    header_words = [
+        w for w in words
+        if w[1] >= top - 1 and w[3] <= header_bottom + 1 and left <= (w[0] + w[2]) / 2 <= tright
+    ]
+    headers = []
+    for i, (x0, x1) in enumerate(cols):
+        in_col = sorted(
+            [w for w in header_words if x0 <= (w[0] + w[2]) / 2 < x1],
+            key=lambda w: (round(w[1]), w[0]),
+        )
+        headers.append(" ".join(w[4] for w in in_col))
+
+    fields = {}
+    for i, text in enumerate(headers):
+        field = _header_field_for(text, i)
+        if field and field not in fields:
+            fields[field] = i
+
+    # Header fields printed above the table ("Store Name:", "Store Format:", "Date:").
+    def find_label(text, prev=None):
+        for k, w in enumerate(words):
+            if w[4] == text and w[3] <= top + 1:
+                if prev is None or (k > 0 and words[k - 1][4] == prev):
+                    return w
+        return None
+
+    lab_name = find_label("Name:", "Store")
+    lab_format = find_label("Format:", "Store")
+    lab_date = find_label("Date:")
+    header = {}
+
+    def baseline(w):
+        return w[3] - 2.0
+
+    if lab_name:
+        limit = (lab_format[0] - 6) if lab_format else ((lab_date[0] - 6) if lab_date else tright - 3)
+        header["store_name"] = (lab_name[2] + 5, baseline(lab_name), limit)
+    if lab_format:
+        limit = (lab_date[0] - 6) if lab_date else tright - 3
+        header["format"] = (lab_format[2] + 5, baseline(lab_format), limit)
+    if lab_date:
+        header["date"] = (lab_date[2] + 5, baseline(lab_date), tright - 3)
+
+    return {
+        "cols": cols,
+        "rows": rows,
+        "fields": fields,
+        "header": header,
+        "headers": headers,
+    }
+
+
+# ---------------------------------------------------------------------------
+# PDF filling
+# ---------------------------------------------------------------------------
+def fit_text(text: str, max_width: float, max_size: float, min_size: float = 4.0):
     """Shrink the font to fit, then cut text if it still does not fit."""
     size = max_size
     while size > min_size and pymupdf.get_text_length(text, fontname=FONT, fontsize=size) > max_width:
@@ -305,42 +412,47 @@ def fit_text(text: str, max_width: float, max_size: float, min_size: float = 5.0
 
 
 def put_header(page: pymupdf.Page, text: str, spec: tuple, ink: tuple) -> None:
-    if not text:
+    if not text or not spec:
         return
     x, baseline, right = spec
     size, t = fit_text(text, right - x - 2, 9.0)
-    page.insert_text((x + 1, baseline), t, fontsize=size, fontname=FONT, color=ink)
+    page.insert_text((x, baseline), t, fontsize=size, fontname=FONT, color=ink)
 
 
-def put_cell(page: pymupdf.Page, text: str, col: tuple, top: float, bottom: float, ink: tuple) -> None:
+def put_cell(page: pymupdf.Page, text: str, col: tuple, row: tuple, ink: tuple) -> None:
+    """Centre the text in its cell, shrinking it so it stays inside the cell borders."""
     if not text:
         return
     x0, x1 = col
-    size, t = fit_text(text, (x1 - x0) - 4, 7.5)
-    baseline = (top + bottom) / 2 + size * 0.35
-    page.insert_text((x0 + 2, baseline), t, fontsize=size, fontname=FONT, color=ink)
+    top, bottom = row
+    size, t = fit_text(text, (x1 - x0) - 3, 7.5)
+    width = pymupdf.get_text_length(t, fontname=FONT, fontsize=size)
+    x = (x0 + x1) / 2 - width / 2
+    y = (top + bottom) / 2 + size * 0.35
+    page.insert_text((x, y), t, fontsize=size, fontname=FONT, color=ink)
 
 
-def fill_store_pdf(template_bytes: bytes, store: dict, report_date: dt.date, ink: tuple) -> bytes:
-    """Build one PDF for a store. Adds pages when the store has more than 17 extinguishers."""
-    tpl = pymupdf.open(stream=clean_template(template_bytes), filetype="pdf")
+def fill_store_pdf(template_bytes: bytes, layout: dict, store: dict, report_date: dt.date, ink: tuple) -> bytes:
+    """Build one PDF for a store. Adds pages when the store has more rows than fit on one page."""
+    clean = clean_template(template_bytes)
+    tpl = pymupdf.open(stream=clean, filetype="pdf")
     out = pymupdf.open()
     rows = store["rows"]
-    n_pages = max(1, math.ceil(len(rows) / ROWS_PER_PAGE))
+    per_page = len(layout["rows"])
+    n_pages = max(1, math.ceil(len(rows) / per_page))
 
     for p in range(n_pages):
         out.insert_pdf(tpl, from_page=0, to_page=0)
         page = out[-1]
 
-        put_header(page, store["store_name"], HDR_STORE_NAME, ink)
-        put_header(page, store["format"], HDR_FORMAT, ink)
-        put_header(page, fmt_date(report_date), HDR_DATE, ink)
+        put_header(page, store["store_name"], layout["header"].get("store_name"), ink)
+        put_header(page, store["format"], layout["header"].get("format"), ink)
+        put_header(page, fmt_date(report_date), layout["header"].get("date"), ink)
 
-        chunk = rows[p * ROWS_PER_PAGE:(p + 1) * ROWS_PER_PAGE]
+        chunk = rows[p * per_page:(p + 1) * per_page]
         for k, row in enumerate(chunk):
-            top, bottom = ROW_EDGES[k], ROW_EDGES[k + 1]
             values = {
-                "sl_no": str(p * ROWS_PER_PAGE + k + 1),
+                "sl_no": str(p * per_page + k + 1),
                 "store_code": store["store_code"],
                 "extinguisher_id": row["extinguisher_id"],
                 "location": row["location"],
@@ -349,7 +461,7 @@ def fill_store_pdf(template_bytes: bytes, store: dict, report_date: dt.date, ink
                 "weight": row["weight"],
                 "serial": row["serial"],
                 "make": row["make"],
-                "mfg_date": fmt_date(row["mfg_date"]) if row["mfg_date"] else "",
+                "mfg_date": fmt_date(row["mfg_date"]),
                 "refilled": fmt_date(row["refilled"]),
                 "hpt": fmt_date(row["hpt"]),
                 "inspection": fmt_date(row["inspection"]),
@@ -363,7 +475,9 @@ def fill_store_pdf(template_bytes: bytes, store: dict, report_date: dt.date, ink
                 "next_due": fmt_date(row["next_due"]),
             }
             for field, text in values.items():
-                put_cell(page, text, COLS[field], top, bottom, ink)
+                if field in layout["fields"]:
+                    col_index = layout["fields"][field]
+                    put_cell(page, text, layout["cols"][col_index], layout["rows"][k], ink)
 
     result = out.tobytes(garbage=3, deflate=True)
     out.close()
@@ -427,10 +541,27 @@ if excel_file is None or template_file is None:
     st.info("Upload the register Excel file and the blank checklist PDF in the sidebar to start.")
     st.stop()
 
+template_bytes = template_file.getvalue()
+try:
+    layout = analyze_template(clean_template(template_bytes))
+except ValueError as e:
+    st.error(str(e))
+    st.stop()
+
+rows_per_page = len(layout["rows"])
+st.sidebar.success(
+    f"Checklist read: {len(layout['cols'])} columns, {rows_per_page} rows per page."
+)
+with st.sidebar.expander("Columns found in the checklist"):
+    st.write([h for h in layout["headers"] if h])
+unmapped = [f for f in ["make", "serial", "refilled", "inspection", "next_due"] if f not in layout["fields"]]
+if unmapped:
+    st.sidebar.warning("The checklist has no column for: " + ", ".join(FIELD_LABELS[f] for f in unmapped))
+
 headers = read_headers(excel_file.getvalue())
 auto = detect_columns(headers)
 
-st.sidebar.header("Column mapping")
+st.sidebar.header("2. Column mapping")
 st.sidebar.caption("Auto-detected from your register. Change any that are wrong; choose (none) to skip.")
 MAP_FIELDS = [
     ("store_code", "Store Code"),
@@ -454,13 +585,12 @@ except ValueError as e:
     st.error(str(e))
     st.write("Columns in your file:", headers)
     st.stop()
-template_bytes = template_file.getvalue()
 
 if "overrides" not in st.session_state:
     st.session_state.overrides = {}  # {row_id: {field: edited value}}
 df = apply_overrides(df)
 
-st.sidebar.header("2. PDF settings")
+st.sidebar.header("3. PDF settings")
 report_date = st.sidebar.date_input("Report date (printed on PDF)", value=dt.date.today(), format="DD-MM-YYYY")
 ink_hex = st.sidebar.color_picker("Text colour on PDF", DEFAULT_INK_HEX)
 ink = hex_to_rgb(ink_hex)
@@ -506,7 +636,7 @@ show_blank_only = st.checkbox("Show only rows with a blank core field", value=Tr
 view = filtered[["row_id", key_col, "store_name"] + EDIT_FIELDS].rename(columns={key_col: "store"})
 view = view.reset_index(drop=True)
 if show_blank_only:
-    blank = (view[CORE_FIELDS[:3]] == "").any(axis=1) | view[["refilled", "inspection", "next_due"]].isna().any(axis=1)
+    blank = (view[["make", "serial", "remarks"]] == "").any(axis=1) | view[["refilled", "inspection", "next_due"]].isna().any(axis=1)
     view = view[blank].reset_index(drop=True)
 
 if view.empty:
@@ -551,7 +681,7 @@ chosen = list(groups.values())
 
 # --- Summary --------------------------------------------------------------
 total_ext = sum(len(s["rows"]) for s in chosen)
-total_pages = sum(max(1, math.ceil(len(s["rows"]) / ROWS_PER_PAGE)) for s in chosen)
+total_pages = sum(max(1, math.ceil(len(s["rows"]) / rows_per_page)) for s in chosen)
 
 m1, m2, m3, m4 = st.columns(4)
 m1.metric("Stores selected", len(chosen))
@@ -567,7 +697,7 @@ with st.expander("Stores in this selection", expanded=False):
                 "Store Name": s["store_name"],
                 "Format": s["format"],
                 "Extinguishers": len(s["rows"]),
-                "Pages": max(1, math.ceil(len(s["rows"]) / ROWS_PER_PAGE)),
+                "Pages": max(1, math.ceil(len(s["rows"]) / rows_per_page)),
                 "Supervisor": filtered.loc[filtered[key_col] == s["store_code"], "supervisor"].iloc[0],
             }
             for s in chosen
@@ -593,7 +723,7 @@ if st.button("Generate PDFs", type="primary"):
             f"FireExt_{safe_name(store['store_code'])}_{safe_name(store['store_name'])}_"
             f"{report_date.strftime('%d%m%Y')}.pdf"
         )
-        results[fname] = fill_store_pdf(template_bytes, store, report_date, ink)
+        results[fname] = fill_store_pdf(template_bytes, layout, store, report_date, ink)
         progress.progress(i / len(chosen), text=f"Generated {i} of {len(chosen)}")
     progress.empty()
     st.session_state.results = results
