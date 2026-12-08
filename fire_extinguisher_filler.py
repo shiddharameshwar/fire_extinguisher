@@ -127,6 +127,25 @@ def hex_to_rgb(hex_color: str) -> tuple:
     return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
 
 
+def _kg(text: str):
+    """'4 KG' -> 4.0, '4.5KG' -> 4.5, anything else -> None."""
+    m = re.search(r"(\d+(?:\.\d+)?)\s*KG", str(text), re.IGNORECASE)
+    return float(m.group(1)) if m else None
+
+
+def clean_type(type_text: str, capacity_text: str) -> tuple:
+    """Return (cleaned type, note). 'ABC 4KG' with Capacity '4 KG' becomes 'ABC'.
+    Only stripped when the capacity in the Type text matches the Capacity column,
+    so conflicting values are left alone and reported."""
+    m = re.match(r"^(ABC|CO2|BC|DCP)\s+(\d+(?:\.\d+)?)\s*KG$", type_text.strip(), re.IGNORECASE)
+    if not m:
+        return type_text, ""
+    base = m.group(1).upper()
+    if _kg(capacity_text) == float(m.group(2)):
+        return base, f"Type '{type_text}' -> '{base}' (capacity was already in Capacity column)"
+    return type_text, f"Check: Type says {m.group(2)} KG but Capacity is '{capacity_text}'"
+
+
 def read_headers(file_bytes: bytes) -> list:
     return [str(c) for c in pd.read_excel(io.BytesIO(file_bytes), dtype=object, nrows=0).columns]
 
@@ -185,6 +204,17 @@ def load_register(file_bytes: bytes, manual: tuple = ()):
     )
     for field in TEXT_FIELDS + ["type", "capacity"]:      # type/capacity are read-only
         df[field] = col(field).map(clean_text)
+
+    # Clean Type text (capacity written into Type), only where it agrees with Capacity.
+    cleaned_notes = []
+    if idx["type"] is not None:
+        new_types = []
+        for pos, (t, cap) in enumerate(zip(df["type"], df["capacity"])):
+            new_t, note = clean_type(t, cap)
+            new_types.append(new_t)
+            if note:
+                cleaned_notes.append({"row": pos + 2, "store": df["store_code"].iloc[pos], "note": note})
+        df["type"] = new_types
     for field in DATE_FIELDS + ["mfg_date"]:               # mfg_date is read-only
         df[field] = col(field).map(to_date)
 
@@ -202,8 +232,54 @@ def load_register(file_bytes: bytes, manual: tuple = ()):
     df = df[~dup_mask].reset_index(drop=True)
     df["row_id"] = df.index
 
-    stats = {"raw_rows": rows_before, "no_code_rows": no_code, "duplicates_removed": dupes}
+    stats = {
+        "raw_rows": rows_before,
+        "no_code_rows": no_code,
+        "duplicates_removed": dupes,
+        "cleaning_notes": cleaned_notes,
+    }
     return df, stats
+
+
+def build_corrected_register(frame: pd.DataFrame) -> bytes:
+    """Excel file with every cleaned value and every edit made in this app (the permanent copy)."""
+    out = pd.DataFrame(
+        {
+            "Store Code": frame["store_code"],
+            "Store Name": frame["store_name"],
+            "Format": frame["format"],
+            "Supervisor Name": frame["supervisor"],
+            "Status": frame["status"],
+            "Extinguisher ID": frame["extinguisher_id"],
+            "Location": frame["location"],
+            "Type": frame["type"],
+            "Capacity": frame["capacity"],
+            "Weight (Kg)": frame["weight"],
+            "Cylinder Serial No.": frame["serial"],
+            "Make": frame["make"],
+            "Mfg. Date": frame["mfg_date"],
+            "Last Refilling Date": frame["refilled"],
+            "HPT Date": frame["hpt"],
+            "Date of Inspection": frame["inspection"],
+            "Pressure Status": frame["pressure"],
+            "Seal & Pin": frame["seal_pin"],
+            "Physical Condition": frame["physical"],
+            "Accessibility": frame["access"],
+            "Overall Status": frame["overall"],
+            "Remarks": frame["remarks"],
+            "Inspected By": frame["inspected_by"],
+            "Next Due Date": frame["next_due"],
+        }
+    )
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl", datetime_format="DD-MM-YYYY", date_format="DD-MM-YYYY") as xw:
+        out.to_excel(xw, sheet_name="Register", index=False)
+        ws = xw.sheets["Register"]
+        ws.freeze_panes = "A2"
+        for col_cells in ws.columns:
+            width = max(len(str(c.value)) if c.value is not None else 0 for c in col_cells[:200])
+            ws.column_dimensions[col_cells[0].column_letter].width = min(max(10, width + 2), 40)
+    return buf.getvalue()
 
 
 def build_groups(df: pd.DataFrame, key_col: str) -> dict:
@@ -371,13 +447,23 @@ def analyze_template(clean_bytes: bytes) -> dict:
                     return w
         return None
 
+    lab_code = find_label("Code:", "Store")
     lab_name = find_label("Name:", "Store")
     lab_format = find_label("Format:", "Store")
     lab_date = find_label("Date:")
     header = {}
 
+    def baseline_of(w):
+        return w[3] - 2.0
+
+    if lab_code:
+        limit = (lab_name[0] - 6) if lab_name else ((lab_format[0] - 6) if lab_format else tright - 3)
+        header["store_code"] = (lab_code[2] + 5, baseline_of(lab_code), limit)
+
     def baseline(w):
         return w[3] - 2.0
+
+    baseline_of = baseline
 
     if lab_name:
         limit = (lab_format[0] - 6) if lab_format else ((lab_date[0] - 6) if lab_date else tright - 3)
@@ -445,6 +531,7 @@ def fill_store_pdf(template_bytes: bytes, layout: dict, store: dict, report_date
         out.insert_pdf(tpl, from_page=0, to_page=0)
         page = out[-1]
 
+        put_header(page, store["store_code"], layout["header"].get("store_code"), ink)
         put_header(page, store["store_name"], layout["header"].get("store_name"), ink)
         put_header(page, store["format"], layout["header"].get("format"), ink)
         put_header(page, fmt_date(report_date), layout["header"].get("date"), ink)
@@ -631,12 +718,26 @@ st.caption(
     "Fill blank Make, Cylinder Serial No., Remarks and the Last Refilling, Date of Inspection and "
     "Next Due dates. Other columns are optional. Edits are kept when you change filters."
 )
+st.markdown("**Location for the selected rows**")
+loc_col1, loc_col2 = st.columns([3, 1])
+bulk_location = loc_col1.text_input(
+    "Type a location, then press Apply to set it on every row in the current selection",
+    key="bulk_location",
+    max_chars=80,
+    placeholder="e.g. Ground floor, near billing counter",
+)
+if loc_col2.button("Apply location", key="apply_location", disabled=not bulk_location.strip()):
+    for rid in filtered["row_id"]:
+        st.session_state.overrides.setdefault(int(rid), {})["location"] = bulk_location.strip()
+    st.rerun()
+
 show_blank_only = st.checkbox("Show only rows with a blank core field", value=True)
 
 view = filtered[["row_id", key_col, "store_name"] + EDIT_FIELDS].rename(columns={key_col: "store"})
 view = view.reset_index(drop=True)
 if show_blank_only:
-    blank = (view[["make", "serial", "remarks"]] == "").any(axis=1) | view[["refilled", "inspection", "next_due"]].isna().any(axis=1)
+    core_text = ["make", "serial", "remarks"] + (["location"] if "location" in layout["fields"] else [])
+    blank = (view[core_text] == "").any(axis=1) | view[["refilled", "inspection", "next_due"]].isna().any(axis=1)
     view = view[blank].reset_index(drop=True)
 
 if view.empty:
@@ -712,6 +813,24 @@ with st.expander("Data check", expanded=False):
         f"Exact duplicates removed: {stats['duplicates_removed']}. "
         "Rows with a blank serial number are kept."
     )
+    if stats["cleaning_notes"]:
+        st.markdown("**Automatic cleaning and items to check**")
+        st.dataframe(pd.DataFrame(stats["cleaning_notes"]), hide_index=True, use_container_width=True)
+    blank_mfg = int(df["mfg_date"].isna().sum())
+    blank_loc = int((df["location"] == "").sum())
+    if blank_mfg or blank_loc:
+        st.write(
+            f"Still blank in the register: Mfg. Date on {blank_mfg} rows, Location on {blank_loc} rows. "
+            "Fill them in the table above or with the Location option."
+        )
+
+st.download_button(
+    "⬇ Download corrected register (.xlsx)",
+    data=build_corrected_register(df),
+    file_name=f"Register_corrected_{report_date.strftime('%d%m%Y')}.xlsx",
+    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    key="register_dl",
+)
 
 # --- Generate -------------------------------------------------------------
 st.subheader("Generate PDFs")
