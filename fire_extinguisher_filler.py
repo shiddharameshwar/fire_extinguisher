@@ -534,7 +534,7 @@ def fill_store_pdf(template_bytes: bytes, layout: dict, store: dict, report_date
         put_header(page, store["store_code"], layout["header"].get("store_code"), ink)
         put_header(page, store["store_name"], layout["header"].get("store_name"), ink)
         put_header(page, store["format"], layout["header"].get("format"), ink)
-        put_header(page, fmt_date(report_date), layout["header"].get("date"), ink)
+        # "Date:" on the form is left blank on purpose. report_date is still used in file names.
 
         chunk = rows[p * per_page:(p + 1) * per_page]
         for k, row in enumerate(chunk):
